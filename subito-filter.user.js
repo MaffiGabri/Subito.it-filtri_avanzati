@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Subito.it - Filtri Avanzati & Automazione
 // @namespace    http://tampermonkey.net/
-// @version      4.0
+// @version      4.1
 // @description  Filtra annunci su Subito.it, rimuove pubblicità, auto-scroll e cambio pagina intelligente
 // @author       MaffiGabri
 // @match        *://*.subito.it/*
@@ -15,12 +15,17 @@
 (function() {
     'use strict';
 
+    // Evita inizializzazioni duplicate
+    if (document.getElementById('tm-filter-panel')) return;
+
     // --- 1. CONFIGURAZIONE E STATO GLOBALE ---
     const CARD_SELECTOR = 'article[class*="card" i], [data-testid="item-card"]';
     const PAGINATION_SELECTOR = 'nav[class*="pagination-container" i], .pagination-container';
     const NEXT_BTN_SELECTOR = 'nav[class*="pagination" i] button[aria-label*="prossima pagina" i]';
     const LIST_START_SELECTOR = '[class*="ListingHeading-module" i], [data-testid="listing-container"], [class*="ItemListContainer-module" i]';
+    const PROFILES_STORAGE_KEY = 'subitoSavedProfiles';
     const PANEL_WIDTH = 305;
+    const MAX_METADATA_ENTRIES = 500;
 
     let savedMin = localStorage.getItem('subitoMinPrice');
     let savedMax = localStorage.getItem('subitoMaxPrice');
@@ -50,57 +55,115 @@
 
     const adMetadataMap = new Map();
 
-    // Variabili di stato per Auto-Scroll, Step-Scroll e Auto-Skip
+    // Cache Regex blacklist
+    let cachedBlacklistStr = null;
+    let cachedBlacklistRegex = null;
+
+    // Cache stato UI per evitare lookup/scritture DOM ridondanti a 10 Hz
+    let statusTextEl = null;
+    let lastStatusText = '';
+    let lastStatusColor = '';
+    let lastStatusClickable = false;
+
+    // Risorse tracciate (timer, rAF, observer, drag)
     let autoScrollRaf = null;
     let stepScrollTimeout = null;
+    let skipCountdownTimer = null;
+    let animationFrameId = null;
+    let scrollRafId = null;
+    let pageChangeTimer = null;
+    let initSyncTimer = null;
+    let debounceTimer = null;
+    let profileFeedbackTimer = null;
+    let resizeDebounceTimer = null;
+    let isObserverConnected = false;
+    let activeDragCleanup = null;
+
+    // Variabili di stato automazione
     let userPausedScroll = false;
     let isHoveringCard = false;
-    let skipCountdownTimer = null;
     let skipRemainingTime = 0;
     let lastRowDetectedCount = null;
     let lastPageSignature = '';
 
+    // --- 1B. GESTIONE PROFILI ---
+    function loadSavedProfiles() {
+        try {
+            const raw = localStorage.getItem(PROFILES_STORAGE_KEY);
+            if (!raw) return {};
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                return parsed;
+            }
+        } catch (err) {
+            // Ignora JSON non valido o storage non disponibile
+        }
+        return {};
+    }
+
+    function persistSavedProfiles(profilesObj) {
+        try {
+            localStorage.setItem(PROFILES_STORAGE_KEY, JSON.stringify(profilesObj));
+            return true;
+        } catch (err) {
+            return false;
+        }
+    }
+
     // --- 2. INDICIZZAZIONE DATI NASCOSTI (JSON-LD & NEXT_DATA) ---
+    function setMetadataEntry(key, value) {
+        if (!key) return;
+        if (adMetadataMap.size >= MAX_METADATA_ENTRIES && !adMetadataMap.has(key)) return;
+        adMetadataMap.set(key, value);
+    }
+
     function indexPageData() {
+        adMetadataMap.clear();
+
         try {
             const nextDataEl = document.getElementById('__NEXT_DATA__');
-            if (nextDataEl) {
+            if (nextDataEl && nextDataEl.textContent) {
                 const nextData = JSON.parse(nextDataEl.textContent);
                 const list = nextData?.props?.pageProps?.initialState?.items?.originalList;
                 if (Array.isArray(list)) {
-                    list.forEach(item => {
+                    for (const item of list) {
                         const url = item?.urls?.default;
                         if (url) {
                             const idMatch = url.match(/-(\d+)\.htm/);
                             const key = idMatch ? idMatch[1] : url;
-                            adMetadataMap.set(key, {
+                            setMetadataEntry(key, {
                                 body: (item.body || '').toLowerCase(),
                                 isCompany: Boolean(item?.advertiser?.company),
                                 shopName: (item?.advertiser?.shopName || '').toLowerCase()
                             });
                         }
-                    });
+                    }
                 }
             }
+        } catch (err) {
+            // Ignora errori di parsing __NEXT_DATA__
+        }
 
-            const ldScripts = document.querySelectorAll('script[type="application/ld+json"]');
-            ldScripts.forEach(script => {
+        const ldScripts = document.querySelectorAll('script[type="application/ld+json"]');
+        for (const script of ldScripts) {
+            try {
+                if (!script.textContent) continue;
                 const data = JSON.parse(script.textContent);
                 const graph = data?.['@graph'];
                 if (Array.isArray(graph)) {
-                    graph.forEach(node => {
+                    for (const node of graph) {
                         if (node.name && node.description) {
-                            adMetadataMap.set(node.name.trim().toLowerCase(), {
+                            setMetadataEntry(node.name.trim().toLowerCase(), {
                                 body: node.description.toLowerCase(),
                                 isCompany: false,
                                 shopName: ''
                             });
                         }
-                    });
+                    }
                 }
-            });
-        } catch (err) {
-            // Ignora errori di parsing JSON
+            } catch (err) {
+                // Isola eventuali blocchi JSON-LD malformati
+            }
         }
     }
 
@@ -200,6 +263,191 @@
                 overflow-y: auto;
             }
             .tm-hidden { display: none !important; }
+
+            /* Barra di stato cliccabile (ripresa Auto-Scroll) */
+            .tm-status-clickable {
+                cursor: pointer;
+                text-decoration: underline;
+                text-underline-offset: 2px;
+                user-select: none;
+            }
+            .tm-status-clickable:hover {
+                opacity: 0.85;
+            }
+
+            /* Pulsante Info e Vista Guida */
+            .tm-info-btn {
+                width: 19px;
+                height: 19px;
+                padding: 0;
+                border-radius: 50%;
+                border: 1.5px solid #adb5bd;
+                background: #ffffff;
+                color: #495057;
+                font-size: 11px;
+                font-weight: 700;
+                font-family: Georgia, serif;
+                line-height: 1;
+                cursor: pointer;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                transition: background 0.15s, color 0.15s, border-color 0.15s;
+            }
+            .tm-info-btn:hover {
+                border-color: #ff3e41;
+                color: #ff3e41;
+            }
+            .tm-info-btn.tm-info-active {
+                background: #ff3e41;
+                border-color: #ff3e41;
+                color: #ffffff;
+            }
+            .tm-info-panel {
+                padding: 12px 14px;
+                display: flex;
+                flex-direction: column;
+                gap: 9px;
+                overflow-y: auto;
+                font-size: 12px;
+                line-height: 1.45;
+                color: #343a40;
+            }
+            .tm-info-heading {
+                font-size: 12.5px;
+                font-weight: 700;
+                color: #212529;
+                margin: 2px 0 0 0;
+                padding-bottom: 4px;
+                border-bottom: 1px solid #e9ecef;
+            }
+            .tm-info-list {
+                margin: 0;
+                padding: 0;
+                list-style: none;
+                display: flex;
+                flex-direction: column;
+                gap: 7px;
+            }
+            .tm-info-list li strong {
+                color: #212529;
+            }
+            .tm-info-default {
+                display: block;
+                font-size: 11px;
+                color: #6c757d;
+                margin-top: 1px;
+            }
+            .tm-info-summary {
+                background: #f8f9fa;
+                border: 1px solid #e9ecef;
+                border-radius: 6px;
+                padding: 8px 10px;
+                font-size: 11.5px;
+                color: #495057;
+            }
+
+            /* Sezione Profili */
+            .tm-profiles-box {
+                background: #f8f9fa;
+                border: 1px solid #e9ecef;
+                border-radius: 6px;
+                padding: 9px 10px;
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+            }
+            .tm-profiles-save-row {
+                display: flex;
+                gap: 6px;
+                align-items: center;
+            }
+            .tm-profiles-save-row .tm-input {
+                flex: 1;
+                padding: 5px 8px;
+                font-size: 12px;
+            }
+            .tm-profile-save-btn {
+                padding: 6px 10px;
+                border: none;
+                border-radius: 6px;
+                background: #ff3e41;
+                color: #ffffff;
+                font-size: 12px;
+                font-weight: 600;
+                cursor: pointer;
+                flex-shrink: 0;
+                transition: background 0.15s;
+            }
+            .tm-profile-save-btn:hover { background: #e03134; }
+            .tm-profiles-feedback {
+                font-size: 11px;
+                font-weight: 600;
+                min-height: 15px;
+                color: #28a745;
+            }
+            .tm-profiles-feedback.tm-feedback-error { color: #dc3545; }
+            .tm-profiles-list {
+                display: flex;
+                flex-direction: column;
+                gap: 5px;
+                max-height: 145px;
+                overflow-y: auto;
+            }
+            .tm-profiles-empty {
+                font-size: 11.5px;
+                color: #6c757d;
+                margin: 0;
+            }
+            .tm-profile-item {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 6px;
+                background: #ffffff;
+                border: 1px solid #dee2e6;
+                border-radius: 5px;
+                padding: 5px 7px;
+            }
+            .tm-profile-name {
+                font-size: 12px;
+                font-weight: 600;
+                color: #212529;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+                flex: 1;
+                min-width: 0;
+            }
+            .tm-profile-actions {
+                display: flex;
+                gap: 4px;
+                flex-shrink: 0;
+            }
+            .tm-profile-action-btn {
+                padding: 3px 7px;
+                border-radius: 4px;
+                font-size: 11px;
+                font-weight: 600;
+                cursor: pointer;
+                border: 1px solid #ced4da;
+                background: #f8f9fa;
+                color: #343a40;
+                transition: background 0.15s, color 0.15s, border-color 0.15s;
+            }
+            .tm-profile-action-btn:hover {
+                background: #e9ecef;
+            }
+            .tm-profile-action-btn.tm-profile-load:hover {
+                background: #28a745;
+                border-color: #28a745;
+                color: #ffffff;
+            }
+            .tm-profile-action-btn.tm-profile-delete:hover {
+                background: #dc3545;
+                border-color: #dc3545;
+                color: #ffffff;
+            }
 
             /* Controlli UI */
             .tm-input { width: 100%; padding: 6px 8px; border: 1px solid #ced4da; border-radius: 6px; font-size: 13px; box-sizing: border-box; background: #fff; color: #212529; transition: border-color 0.2s; }
@@ -349,6 +597,16 @@
         }
     }
 
+    function getBlacklistRegex(blacklistStr) {
+        const normalized = blacklistStr || '';
+        if (normalized === cachedBlacklistStr) {
+            return cachedBlacklistRegex;
+        }
+        cachedBlacklistStr = normalized;
+        cachedBlacklistRegex = buildBlacklistRegex(normalized);
+        return cachedBlacklistRegex;
+    }
+
     // --- 5. AUTOMAZIONE INTELLIGENTE: AUTO-START, AUTO-SCROLL E AUTO-SKIP ---
 
     function isPaginationInViewport() {
@@ -363,10 +621,9 @@
      * subito prima dei bottoni di paginazione.
      */
     function getLastRowValidAdsCount() {
-        // Prende tutte le card della griglia principale (escludendo i widget carosello dentro <ul> come "Scelti per te")
         const layoutCards = Array.from(document.querySelectorAll(CARD_SELECTOR)).filter(card => {
             if (isBannerCard(card)) return false;
-            if (card.closest('ul')) return false; // Esclude carosello orizzontale
+            if (card.closest('ul')) return false;
             if (card.classList.contains('tm-filtered-card-collapse')) return false;
             const rect = card.getBoundingClientRect();
             return rect.height > 0 && rect.width > 0;
@@ -374,10 +631,8 @@
 
         if (layoutCards.length === 0) return 0;
 
-        // Trova la coordinata Y (top) dell'ultima riga fisica prima dei pulsanti di paginazione
         const maxTop = Math.max(...layoutCards.map(c => c.getBoundingClientRect().top));
 
-        // Filtra le card che appartengono a quell'ultima riga (tolleranza 30px) e che NON sono ghostate
         const validOnLastRow = layoutCards.filter(card => {
             const rect = card.getBoundingClientRect();
             const isOnLastRow = Math.abs(rect.top - maxTop) < 30;
@@ -431,7 +686,7 @@
     }
 
     function startAutoSkipCountdown() {
-        if (!state.isActive || !state.autoSkip || skipCountdownTimer) return;
+        if (!state.isActive || !state.autoSkip || skipCountdownTimer || document.hidden) return;
 
         const nextBtn = document.querySelector(NEXT_BTN_SELECTOR);
         if (!nextBtn || nextBtn.disabled) return;
@@ -440,12 +695,11 @@
         updateCounterUI();
 
         skipCountdownTimer = setInterval(() => {
-            if (!state.isActive || !state.autoSkip || !isPaginationInViewport()) {
+            if (!state.isActive || !state.autoSkip || document.hidden || !isPaginationInViewport()) {
                 stopAutoSkipCountdown();
                 return;
             }
 
-            // Se il mouse è sopra un annuncio, mette in pausa il conto alla rovescia
             if (isHoveringCard) {
                 updateCounterUI();
                 return;
@@ -477,7 +731,6 @@
     }
 
     function getStepScrollDistance() {
-        // Misura l'altezza reale di una card visibile per scorrere esattamente di 1 riga alla volta
         const sampleCard = Array.from(document.querySelectorAll(CARD_SELECTOR)).find(c => {
             return !isBannerCard(c) && !c.classList.contains('tm-filtered-card-collapse') && c.getBoundingClientRect().height > 50;
         });
@@ -488,7 +741,7 @@
     }
 
     function runContinuousScrollStep() {
-        if (!state.isActive || !state.autoScroll || state.smartAutomation || userPausedScroll) {
+        if (!state.isActive || !state.autoScroll || state.smartAutomation || userPausedScroll || document.hidden) {
             stopAutoScroll();
             return;
         }
@@ -508,7 +761,9 @@
     }
 
     function runSmartStepScroll() {
-        if (!state.isActive || !state.autoScroll || !state.smartAutomation || userPausedScroll) {
+        stepScrollTimeout = null;
+
+        if (!state.isActive || !state.autoScroll || !state.smartAutomation || userPausedScroll || document.hidden) {
             stopAutoScroll();
             return;
         }
@@ -523,7 +778,6 @@
         }
 
         const speedVal = Math.max(0.5, parseFloat(state.autoScrollSpeed) || 5);
-        // Pausa di lettura inversamente proporzionale alla velocità (es: vel 5 -> 1500ms di pausa fissa tra gli step)
         const pauseMs = Math.max(400, Math.round(7500 / speedVal));
 
         if (!isHoveringCard) {
@@ -535,7 +789,7 @@
     }
 
     function triggerPageAutomation() {
-        if (!state.isActive) {
+        if (!state.isActive || document.hidden) {
             stopAutoScroll();
             stopAutoSkipCountdown();
             return;
@@ -560,8 +814,20 @@
         }
     }
 
-    // Rileva quando il mouse entra/esce da un annuncio per mettere in pausa l'Auto-Skip
+    function resumeAutoScroll() {
+        if (!state.isActive || !state.autoScroll || !userPausedScroll) return;
+        userPausedScroll = false;
+        updateCounterUI();
+        triggerPageAutomation();
+    }
+
+    // Rileva hover sugli annunci solo quando effettivamente richiesto dalle automazioni
     document.addEventListener('mouseover', (e) => {
+        if (!state.isActive || (!state.autoSkip && !(state.autoScroll && state.smartAutomation))) {
+            isHoveringCard = false;
+            return;
+        }
+
         const card = e.target.closest?.(CARD_SELECTOR);
         if (card && !card.classList.contains('tm-filtered-card-collapse') && !isBannerCard(card)) {
             if (!isHoveringCard) {
@@ -574,63 +840,109 @@
         }
     }, { passive: true });
 
-    // Se l'utente usa la rotellina verso l'alto, mette in pausa l'auto-scroll
+    // Se l'utente usa la rotellina verso l'alto, mette in pausa l'auto-scroll e aggiorna la barra di stato
     window.addEventListener('wheel', (e) => {
-        if (e.deltaY < 0 && state.autoScroll) {
+        if (e.deltaY < 0 && state.isActive && state.autoScroll && !userPausedScroll) {
             userPausedScroll = true;
             stopAutoScroll();
+            updateCounterUI();
         }
     }, { passive: true });
 
-    // Controlla durante lo scroll se sono comparsi i numeri di paginazione
+    // Controlla durante lo scroll (throttled via rAF) se sono comparsi i numeri di paginazione
     window.addEventListener('scroll', () => {
-        if (!state.isActive) return;
-        if (isPaginationInViewport()) {
-            stopAutoScroll();
-            if (state.autoSkip && !skipCountdownTimer) {
-                startAutoSkipCountdown();
+        if (!state.isActive || (!state.autoScroll && !state.autoSkip && !skipCountdownTimer)) return;
+        if (scrollRafId) return;
+
+        scrollRafId = requestAnimationFrame(() => {
+            scrollRafId = null;
+            if (!state.isActive) return;
+
+            if (isPaginationInViewport()) {
+                stopAutoScroll();
+                if (state.autoSkip && !skipCountdownTimer) {
+                    startAutoSkipCountdown();
+                }
+            } else if (skipCountdownTimer) {
+                stopAutoSkipCountdown();
             }
-        } else if (skipCountdownTimer) {
-            stopAutoSkipCountdown();
-        }
+        });
     }, { passive: true });
+
+    // Sospende le automazioni quando la scheda non è visibile
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+            stopAutoScroll();
+            stopAutoSkipCountdown();
+            isHoveringCard = false;
+        } else if (state.isActive) {
+            triggerPageAutomation();
+        }
+    });
 
     // --- 6. MOTORE DI FILTRAGGIO ---
 
-    function updateCounterUI() {
-        const statusText = document.getElementById('tm-status-text');
-        if (!statusText) return;
+    function setStatusUI(text, color, isClickable = false) {
+        if (!statusTextEl) {
+            statusTextEl = document.getElementById('tm-status-text');
+        }
+        if (!statusTextEl) return;
 
+        if (text !== lastStatusText) {
+            statusTextEl.textContent = text;
+            lastStatusText = text;
+        }
+        if (color !== lastStatusColor) {
+            statusTextEl.style.color = color;
+            lastStatusColor = color;
+        }
+        if (isClickable !== lastStatusClickable) {
+            statusTextEl.classList.toggle('tm-status-clickable', isClickable);
+            if (isClickable) {
+                statusTextEl.setAttribute('role', 'button');
+                statusTextEl.setAttribute('tabindex', '0');
+                statusTextEl.title = 'Clicca per riprendere lo scorrimento automatico';
+            } else {
+                statusTextEl.removeAttribute('role');
+                statusTextEl.removeAttribute('tabindex');
+                statusTextEl.removeAttribute('title');
+            }
+            lastStatusClickable = isClickable;
+        }
+    }
+
+    function updateCounterUI() {
         if (!state.isActive) {
-            statusText.textContent = 'Filtri Disattivati';
-            statusText.style.color = '#6c757d';
+            setStatusUI('Filtri Disattivati', '#6c757d', false);
             return;
         }
 
         if (skipCountdownTimer && skipRemainingTime > 0) {
             if (isHoveringCard) {
-                statusText.textContent = `⏸️ Skip in pausa (mouse su annuncio) • ${skipRemainingTime.toFixed(1)}s`;
-                statusText.style.color = '#fd7e14';
+                setStatusUI(`⏸️ Skip in pausa (mouse su annuncio) • ${skipRemainingTime.toFixed(1)}s`, '#fd7e14', false);
             } else {
                 const rowInfo = (state.smartAutomation && lastRowDetectedCount !== null)
                     ? ` (${lastRowDetectedCount} ann. ultima riga)`
                     : '';
-                statusText.textContent = `⏭️ Skip tra ${skipRemainingTime.toFixed(1)}s${rowInfo}`;
-                statusText.style.color = '#ff3e41';
+                setStatusUI(`⏭️ Skip tra ${skipRemainingTime.toFixed(1)}s${rowInfo}`, '#ff3e41', false);
             }
+            return;
+        }
+
+        if (state.autoScroll && userPausedScroll) {
+            setStatusUI('⏸️ Scroll in pausa (Clicca per riprendere)', '#fd7e14', true);
             return;
         }
 
         const allCards = document.querySelectorAll(CARD_SELECTOR);
         let hiddenCount = 0;
-        allCards.forEach(c => {
+        for (const c of allCards) {
             if (c.classList.contains('tm-filtered-card-ghost') || c.classList.contains('tm-filtered-card-collapse')) {
                 hiddenCount++;
             }
-        });
+        }
 
-        statusText.textContent = `Attivo • Nascosti: ${hiddenCount} su ${allCards.length} annunci`;
-        statusText.style.color = '#28a745';
+        setStatusUI(`Attivo • Nascosti: ${hiddenCount} su ${allCards.length} annunci`, '#28a745', false);
     }
 
     function processCards(cardsArray) {
@@ -638,12 +950,14 @@
         document.body.classList.toggle('tm-hide-banners', shouldHideBanners);
 
         if (!state.isActive) {
-            cardsArray.forEach(c => c.classList.remove('tm-filtered-card-ghost', 'tm-filtered-card-collapse'));
+            for (const c of cardsArray) {
+                c.classList.remove('tm-filtered-card-ghost', 'tm-filtered-card-collapse');
+            }
             updateCounterUI();
             return;
         }
 
-        const blacklistRegex = buildBlacklistRegex(state.blacklist);
+        const blacklistRegex = getBlacklistRegex(state.blacklist);
         const minP = parseFloat(state.minPrice);
         const maxP = parseFloat(state.maxPrice);
         const hasMin = !isNaN(minP);
@@ -651,8 +965,8 @@
         const actualMin = hasMin ? minP : 0;
         const actualMax = hasMax ? maxP : Infinity;
 
-        cardsArray.forEach(card => {
-            if (isBannerCard(card)) return;
+        for (const card of cardsArray) {
+            if (!card.isConnected || isBannerCard(card)) continue;
 
             let shouldHide = false;
             const { searchableText, isCompany } = extractCleanCardData(card);
@@ -693,13 +1007,15 @@
             } else {
                 card.classList.remove('tm-filtered-card-ghost', 'tm-filtered-card-collapse');
             }
-        });
+        }
 
         updateCounterUI();
         triggerPageAutomation();
     }
 
-    // --- 7. GESTIONE CAMBIO PAGINA (SPA NEXT.JS) E OBSERVER ---
+    // --- 7. GESTIONE CAMBIO PAGINA (SPA NEXT.JS), OBSERVER E PULIZIA RISORSE ---
+
+    const pendingNodes = new Set();
 
     function getCurrentPageSignature() {
         const currentPageEl = document.querySelector('[class*="pagination" i] [class*="current-page" i]');
@@ -716,23 +1032,46 @@
             stopAutoSkipCountdown();
             stopAutoScroll();
             indexPageData();
-
             executeAutoStartToList();
-            setTimeout(() => {
+
+            if (pageChangeTimer) {
+                clearTimeout(pageChangeTimer);
+            }
+            pageChangeTimer = setTimeout(() => {
+                pageChangeTimer = null;
+                if (!state.isActive) return;
                 executeAutoStartToList();
                 processCards(Array.from(document.querySelectorAll(CARD_SELECTOR)));
             }, 180);
         }
     }
 
-    const pendingNodes = new Set();
-    let animationFrameId = null;
+    function flushMutations() {
+        animationFrameId = null;
+        if (!state.isActive) {
+            pendingNodes.clear();
+            return;
+        }
+
+        handlePageChangeIfNeeded();
+
+        if (pendingNodes.size > 0) {
+            const connectedBatch = [];
+            for (const node of pendingNodes) {
+                if (node.isConnected) {
+                    connectedBatch.push(node);
+                }
+            }
+            pendingNodes.clear();
+
+            if (connectedBatch.length > 0) {
+                processCards(connectedBatch);
+            }
+        }
+    }
 
     const observer = new MutationObserver((mutations) => {
-        handlePageChangeIfNeeded();
         if (!state.isActive) return;
-
-        let hasNewCards = false;
 
         for (const mutation of mutations) {
             if (mutation.type === 'childList') {
@@ -742,12 +1081,10 @@
 
                     if (node.matches?.(CARD_SELECTOR)) {
                         pendingNodes.add(node);
-                        hasNewCards = true;
                     } else if (node.querySelectorAll) {
                         const innerCards = node.querySelectorAll(CARD_SELECTOR);
-                        if (innerCards.length > 0) {
-                            innerCards.forEach(c => pendingNodes.add(c));
-                            hasNewCards = true;
+                        for (const card of innerCards) {
+                            pendingNodes.add(card);
                         }
                     }
                 }
@@ -755,17 +1092,88 @@
                 const closestCard = mutation.target.closest?.(CARD_SELECTOR);
                 if (closestCard) {
                     pendingNodes.add(closestCard);
-                    hasNewCards = true;
                 }
             }
         }
 
-        if (hasNewCards) {
-            if (animationFrameId) cancelAnimationFrame(animationFrameId);
-            animationFrameId = requestAnimationFrame(() => {
-                processCards(Array.from(pendingNodes));
-                pendingNodes.clear();
-            });
+        if (!animationFrameId) {
+            animationFrameId = requestAnimationFrame(flushMutations);
+        }
+    });
+
+    function startObserver() {
+        if (isObserverConnected || !document.body) return;
+        observer.observe(document.body, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['src', 'href', 'data-testid']
+        });
+        isObserverConnected = true;
+    }
+
+    function stopObserver() {
+        if (isObserverConnected) {
+            observer.disconnect();
+            isObserverConnected = false;
+        }
+        if (animationFrameId) {
+            cancelAnimationFrame(animationFrameId);
+            animationFrameId = null;
+        }
+        pendingNodes.clear();
+    }
+
+    function stopAllBackgroundWork(clearMetadata = false) {
+        stopObserver();
+        stopAutoScroll();
+        stopAutoSkipCountdown();
+
+        if (pageChangeTimer) {
+            clearTimeout(pageChangeTimer);
+            pageChangeTimer = null;
+        }
+        if (initSyncTimer) {
+            clearTimeout(initSyncTimer);
+            initSyncTimer = null;
+        }
+        if (debounceTimer) {
+            clearTimeout(debounceTimer);
+            debounceTimer = null;
+        }
+        if (profileFeedbackTimer) {
+            clearTimeout(profileFeedbackTimer);
+            profileFeedbackTimer = null;
+        }
+        if (resizeDebounceTimer) {
+            clearTimeout(resizeDebounceTimer);
+            resizeDebounceTimer = null;
+        }
+        if (scrollRafId) {
+            cancelAnimationFrame(scrollRafId);
+            scrollRafId = null;
+        }
+        if (activeDragCleanup) {
+            activeDragCleanup();
+        }
+
+        isHoveringCard = false;
+
+        if (clearMetadata) {
+            adMetadataMap.clear();
+        }
+    }
+
+    window.addEventListener('pagehide', () => {
+        stopAllBackgroundWork(true);
+    });
+
+    window.addEventListener('pageshow', (e) => {
+        if (e.persisted && state.isActive) {
+            lastPageSignature = getCurrentPageSignature();
+            indexPageData();
+            startObserver();
+            processCards(Array.from(document.querySelectorAll(CARD_SELECTOR)));
         }
     });
 
@@ -794,7 +1202,8 @@
                 <span style="font-weight: 700; color: #ff3e41; font-size: 14px; letter-spacing: -0.3px;">⠿ Filtri Subito</span>
                 <div style="display: flex; align-items: center; gap: 8px; margin-left: 15px;">
                     <span id="tm-status-circle" style="width: 10px; height: 10px; border-radius: 50%; display: inline-block;"></span>
-                    <button id="tm-toggle-btn" style="background:none; border:none; font-size:20px; font-weight:bold; color:#6c757d; cursor:pointer; line-height: 1;">
+                    <button id="tm-info-btn" type="button" class="tm-info-btn" title="Profili e guida ai parametri" aria-label="Profili e informazioni sui parametri" aria-expanded="false">i</button>
+                    <button id="tm-toggle-btn" type="button" style="background:none; border:none; font-size:20px; font-weight:bold; color:#6c757d; cursor:pointer; line-height: 1;">
                         ${state.isMinimized ? '+' : '−'}
                     </button>
                 </div>
@@ -883,14 +1292,65 @@
 
                 <div id="tm-status-text" style="font-size: 11.5px; text-align: center; font-weight: 600; margin-top: 2px;"></div>
             </div>
+
+            <div id="tm-info-panel" class="tm-info-panel tm-hidden">
+                <div class="tm-info-heading">Profili salvati</div>
+                <div class="tm-profiles-box">
+                    <div class="tm-profiles-save-row">
+                        <input type="text" id="tm-profile-name-input" class="tm-input" maxlength="40" placeholder="Nome profilo (es. Auto, Telefoni)">
+                        <button id="tm-profile-save-btn" type="button" class="tm-profile-save-btn">Salva</button>
+                    </div>
+                    <div id="tm-profiles-feedback" class="tm-profiles-feedback tm-hidden"></div>
+                    <div id="tm-profiles-list" class="tm-profiles-list"></div>
+                </div>
+
+                <div class="tm-info-heading">Filtri</div>
+                <ul class="tm-info-list">
+                    <li><strong>Min / Max:</strong> filtra per prezzo (con Min esclude i senza prezzo).</li>
+                    <li><strong>Blacklist:</strong> parole intere da escludere, separate da virgola.</li>
+                    <li><strong>Vetrina / Pro:</strong> nasconde promossi e venditori Pro.</li>
+                    <li><strong>Scomparsa totale:</strong> elimina le card e compatta la griglia (spento = semitrasparenti).</li>
+                </ul>
+
+                <div class="tm-info-heading">Avanzate</div>
+                <ul class="tm-info-list">
+                    <li><strong>Senza prezzo / Aziende / Banner:</strong> rimuove annunci senza prezzo, negozi e pubblicità.</li>
+                    <li><strong>Auto-start:</strong> salta subito al primo annuncio.</li>
+                    <li><strong>Auto-scroll:</strong> scorre in basso (rotellina su pausa; clicca lo stato per riprendere).</li>
+                    <li><strong>Auto-skip:</strong> cambia pagina a fine lista (pausa col mouse su un annuncio).</li>
+                    <li><strong>Intelligente:</strong> scorre a passi e adatta l'attesa all'ultima riga.</li>
+                    <li><strong>Reset:</strong> azzera tutto senza eliminare i profili.</li>
+                </ul>
+
+                <div class="tm-info-summary">
+                    <strong>Default:</strong> Scroll: 5. Skip: 3s.
+                </div>
+
+                <button id="tm-info-close-btn" type="button" class="tm-btn tm-btn-off">Torna ai filtri</button>
+            </div>
         `;
         document.body.appendChild(panel);
 
+        statusTextEl = document.getElementById('tm-status-text');
+        const toggleBtn = document.getElementById('tm-btn-toggle');
+        const statusCircle = document.getElementById('tm-status-circle');
+        const bodyPanel = document.getElementById('tm-panel-body');
+        const infoPanel = document.getElementById('tm-info-panel');
+        const infoBtn = document.getElementById('tm-info-btn');
+        const infoCloseBtn = document.getElementById('tm-info-close-btn');
+        const toggleBtnMain = document.getElementById('tm-toggle-btn');
+        const profileNameInput = document.getElementById('tm-profile-name-input');
+        const profileSaveBtn = document.getElementById('tm-profile-save-btn');
+        const profileFeedbackEl = document.getElementById('tm-profiles-feedback');
+        const profilesListEl = document.getElementById('tm-profiles-list');
         const inputMin = document.getElementById('tm-input-min');
         const inputMax = document.getElementById('tm-input-max');
         const inputBlacklist = document.getElementById('tm-input-blacklist');
         const inputScrollSpeed = document.getElementById('tm-input-scroll-speed');
         const inputSkipSec = document.getElementById('tm-input-skip-sec');
+
+        let isInfoOpen = false;
+        let savedProfiles = loadSavedProfiles();
 
         inputMin.value = state.minPrice;
         inputMax.value = state.maxPrice;
@@ -898,14 +1358,155 @@
         inputScrollSpeed.value = state.autoScrollSpeed;
         inputSkipSec.value = state.autoSkipSeconds;
 
-        if (state.isMinimized) {
-            panel.style.width = 'auto';
+        // Ripresa Auto-Scroll cliccando la barra di stato in pausa
+        statusTextEl.addEventListener('click', resumeAutoScroll);
+        statusTextEl.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                if (state.isActive && state.autoScroll && userPausedScroll) {
+                    e.preventDefault();
+                    resumeAutoScroll();
+                }
+            }
+        });
+
+        // Mantiene il pannello dentro i margini visibili della finestra
+        function clampPanelToViewport(persist = false) {
+            const panelWidth = panel.offsetWidth || (state.isMinimized && !isInfoOpen ? 160 : PANEL_WIDTH);
+            const panelHeight = panel.offsetHeight || 50;
+            const maxX = Math.max(0, window.innerWidth - panelWidth);
+            const maxY = Math.max(0, window.innerHeight - panelHeight);
+
+            const currentLeft = parseFloat(panel.style.left);
+            const currentTop = parseFloat(panel.style.top);
+
+            if (!isNaN(currentLeft) && !isNaN(currentTop)) {
+                const clampedX = Math.max(0, Math.min(currentLeft, maxX));
+                const clampedY = Math.max(0, Math.min(currentTop, maxY));
+
+                if (clampedX !== currentLeft) {
+                    panel.style.left = `${clampedX}px`;
+                }
+                if (clampedY !== currentTop) {
+                    panel.style.top = `${clampedY}px`;
+                }
+
+                if (persist && (clampedX !== currentLeft || clampedY !== currentTop)) {
+                    localStorage.setItem('subitoPanelLeft', clampedX);
+                    localStorage.setItem('subitoPanelTop', clampedY);
+                }
+            } else {
+                const rect = panel.getBoundingClientRect();
+                if (rect.left < 0 || rect.top < 0 || rect.right > window.innerWidth || rect.bottom > window.innerHeight) {
+                    const clampedX = Math.max(0, Math.min(rect.left, maxX));
+                    const clampedY = Math.max(0, Math.min(rect.top, maxY));
+                    panel.style.left = `${clampedX}px`;
+                    panel.style.top = `${clampedY}px`;
+                    panel.style.right = 'auto';
+                    panel.style.bottom = 'auto';
+
+                    if (persist) {
+                        localStorage.setItem('subitoPanelLeft', clampedX);
+                        localStorage.setItem('subitoPanelTop', clampedY);
+                    }
+                }
+            }
         }
 
-        function updateStateUI() {
-            const toggleBtn = document.getElementById('tm-btn-toggle');
-            const statusCircle = document.getElementById('tm-status-circle');
+        window.addEventListener('resize', () => {
+            if (resizeDebounceTimer) clearTimeout(resizeDebounceTimer);
+            resizeDebounceTimer = setTimeout(() => {
+                resizeDebounceTimer = null;
+                clampPanelToViewport(true);
+            }, 150);
+        }, { passive: true });
 
+        function showProfileFeedback(message, isError = false) {
+            if (profileFeedbackTimer) {
+                clearTimeout(profileFeedbackTimer);
+                profileFeedbackTimer = null;
+            }
+            profileFeedbackEl.textContent = message;
+            profileFeedbackEl.classList.toggle('tm-feedback-error', isError);
+            profileFeedbackEl.classList.remove('tm-hidden');
+
+            profileFeedbackTimer = setTimeout(() => {
+                profileFeedbackTimer = null;
+                profileFeedbackEl.classList.add('tm-hidden');
+            }, 2400);
+        }
+
+        function renderProfilesList() {
+            const sortedNames = Object.keys(savedProfiles).sort((a, b) =>
+                a.localeCompare(b, 'it', { sensitivity: 'base' })
+            );
+
+            profilesListEl.replaceChildren();
+
+            if (sortedNames.length === 0) {
+                const emptyMsg = document.createElement('p');
+                emptyMsg.className = 'tm-profiles-empty';
+                emptyMsg.textContent = 'Nessun profilo salvato.';
+                profilesListEl.appendChild(emptyMsg);
+                return;
+            }
+
+            const fragment = document.createDocumentFragment();
+
+            for (const name of sortedNames) {
+                const row = document.createElement('div');
+                row.className = 'tm-profile-item';
+
+                const label = document.createElement('span');
+                label.className = 'tm-profile-name';
+                label.textContent = name;
+                label.title = name;
+
+                const actions = document.createElement('div');
+                actions.className = 'tm-profile-actions';
+
+                const loadBtn = document.createElement('button');
+                loadBtn.type = 'button';
+                loadBtn.className = 'tm-profile-action-btn tm-profile-load';
+                loadBtn.textContent = 'Carica';
+                loadBtn.dataset.action = 'load';
+                loadBtn.dataset.profileName = name;
+
+                const deleteBtn = document.createElement('button');
+                deleteBtn.type = 'button';
+                deleteBtn.className = 'tm-profile-action-btn tm-profile-delete';
+                deleteBtn.textContent = 'Elimina';
+                deleteBtn.dataset.action = 'delete';
+                deleteBtn.dataset.profileName = name;
+
+                actions.append(loadBtn, deleteBtn);
+                row.append(label, actions);
+                fragment.appendChild(row);
+            }
+
+            profilesListEl.appendChild(fragment);
+        }
+
+        function syncPanelVisibility() {
+            const isExpanded = isInfoOpen || !state.isMinimized;
+            infoPanel.classList.toggle('tm-hidden', !isInfoOpen);
+            bodyPanel.classList.toggle('tm-hidden', isInfoOpen || state.isMinimized);
+            infoBtn.classList.toggle('tm-hidden', !isExpanded); // <-- Aggiungi questa riga
+            infoBtn.classList.toggle('tm-info-active', isInfoOpen);
+            infoBtn.setAttribute('aria-expanded', isInfoOpen.toString());
+            panel.style.width = isExpanded ? `${PANEL_WIDTH}px` : 'auto';
+            toggleBtnMain.textContent = isExpanded ? '−' : '+';
+
+            if (isInfoOpen) {
+                savedProfiles = loadSavedProfiles();
+                renderProfilesList();
+            }
+
+            clampPanelToViewport(false);
+        }
+
+        syncPanelVisibility();
+
+        function updateStateUI() {
             if (state.isActive) {
                 toggleBtn.textContent = 'Filtro Attivo (Clicca per spegnere)';
                 toggleBtn.className = 'tm-btn tm-btn-on';
@@ -927,6 +1528,17 @@
             el.addEventListener('focus', autoSelect);
         });
 
+        // Toggle Guida Rapida & Profili (Info)
+        infoBtn.addEventListener('click', () => {
+            isInfoOpen = !isInfoOpen;
+            syncPanelVisibility();
+        });
+
+        infoCloseBtn.addEventListener('click', () => {
+            isInfoOpen = false;
+            syncPanelVisibility();
+        });
+
         // Toggle Dropdown Impostazioni Avanzate
         const advBtn = document.getElementById('tm-adv-dropdown-btn');
         const advContent = document.getElementById('tm-adv-dropdown-content');
@@ -937,11 +1549,14 @@
             localStorage.setItem('subitoAdvDropdownOpen', state.isAdvOpen);
             advContent.classList.toggle('tm-hidden', !state.isAdvOpen);
             advArrow.textContent = state.isAdvOpen ? '▴' : '▾';
+            clampPanelToViewport(false);
         });
 
-        // Drag & Drop
+        // Drag & Drop con rimozione garantita dei listener
         const header = document.getElementById('tm-drag-header');
-        let startX, startY;
+        let startX = 0;
+        let startY = 0;
+        let isDragging = false;
 
         function onMouseMove(e) {
             const x = Math.max(0, Math.min(e.clientX - startX, window.innerWidth - panel.offsetWidth));
@@ -952,42 +1567,65 @@
             panel.style.right = 'auto';
         }
 
-        function onMouseUp() {
+        function cleanupDragListeners() {
+            if (!isDragging) return;
+            isDragging = false;
             document.removeEventListener('mousemove', onMouseMove);
             document.removeEventListener('mouseup', onMouseUp);
-            localStorage.setItem('subitoPanelLeft', parseFloat(panel.style.left));
-            localStorage.setItem('subitoPanelTop', parseFloat(panel.style.top));
+            window.removeEventListener('blur', cleanupDragListeners);
         }
+
+        function onMouseUp() {
+            cleanupDragListeners();
+            const left = parseFloat(panel.style.left);
+            const top = parseFloat(panel.style.top);
+            if (!isNaN(left) && !isNaN(top)) {
+                localStorage.setItem('subitoPanelLeft', left);
+                localStorage.setItem('subitoPanelTop', top);
+            }
+        }
+
+        activeDragCleanup = cleanupDragListeners;
 
         header.addEventListener('mousedown', (e) => {
             if (e.target.tagName === 'BUTTON') return;
+            cleanupDragListeners();
             const rect = panel.getBoundingClientRect();
             startX = e.clientX - rect.left;
             startY = e.clientY - rect.top;
+            isDragging = true;
             e.preventDefault();
             document.addEventListener('mousemove', onMouseMove);
             document.addEventListener('mouseup', onMouseUp);
+            window.addEventListener('blur', cleanupDragListeners);
         });
 
         // Minimizza pannello
-        const bodyPanel = document.getElementById('tm-panel-body');
-        const toggleBtnMain = document.getElementById('tm-toggle-btn');
-
         toggleBtnMain.addEventListener('click', () => {
-            state.isMinimized = !state.isMinimized;
+            if (isInfoOpen) {
+                isInfoOpen = false;
+                state.isMinimized = true;
+            } else {
+                state.isMinimized = !state.isMinimized;
+            }
             localStorage.setItem('subitoPanelMinimized', state.isMinimized);
-            bodyPanel.classList.toggle('tm-hidden', state.isMinimized);
-            panel.style.width = state.isMinimized ? 'auto' : `${PANEL_WIDTH}px`;
-            toggleBtnMain.textContent = state.isMinimized ? '+' : '−';
+            syncPanelVisibility();
         });
 
         const forceRecalculateAll = () => {
-            indexPageData();
+            if (state.isActive) {
+                indexPageData();
+            }
             const allCards = Array.from(document.querySelectorAll(CARD_SELECTOR));
             processCards(allCards);
         };
 
         const applyFilters = () => {
+            if (debounceTimer) {
+                clearTimeout(debounceTimer);
+                debounceTimer = null;
+            }
+
             state.minPrice = inputMin.value;
             state.maxPrice = inputMax.value;
             state.blacklist = inputBlacklist.value;
@@ -1006,8 +1644,11 @@
 
             state.isActive = true;
             userPausedScroll = false;
+            isHoveringCard = false;
             stopAutoScroll();
             stopAutoSkipCountdown();
+            lastPageSignature = getCurrentPageSignature();
+            startObserver();
 
             localStorage.setItem('subitoMinPrice', state.minPrice);
             localStorage.setItem('subitoMaxPrice', state.maxPrice);
@@ -1030,17 +1671,136 @@
             forceRecalculateAll();
         };
 
-        let debounceTimer = null;
+        // Salvataggio, caricamento ed eliminazione profili
+        function captureCurrentProfileSettings() {
+            return {
+                minPrice: inputMin.value,
+                maxPrice: inputMax.value,
+                blacklist: inputBlacklist.value,
+                hideSponsored: document.getElementById('tm-check-sponsored').checked,
+                collapseMode: document.getElementById('tm-check-collapse').checked,
+                hideNoPrice: document.getElementById('tm-check-noprice').checked,
+                hideCompanies: document.getElementById('tm-check-companies').checked,
+                hideAdBanners: document.getElementById('tm-check-adbanners').checked,
+                autoStartList: document.getElementById('tm-check-autostart').checked,
+                autoScroll: document.getElementById('tm-check-autoscroll').checked,
+                autoScrollSpeed: Math.max(0.5, parseFloat(inputScrollSpeed.value) || 5),
+                autoSkip: document.getElementById('tm-check-autoskip').checked,
+                autoSkipSeconds: Math.max(0.5, parseFloat(inputSkipSec.value) || 3),
+                smartAutomation: document.getElementById('tm-check-smartmode').checked
+            };
+        }
+
+        function saveCurrentProfile() {
+            const rawName = profileNameInput.value.trim();
+            if (!rawName) {
+                showProfileFeedback('Inserisci un nome per il profilo.', true);
+                profileNameInput.focus();
+                return;
+            }
+
+            savedProfiles = loadSavedProfiles();
+            const existingKey = Object.keys(savedProfiles).find(
+                key => key.toLowerCase() === rawName.toLowerCase()
+            );
+            const isOverwrite = Boolean(existingKey);
+
+            if (existingKey && existingKey !== rawName) {
+                delete savedProfiles[existingKey];
+            }
+
+            savedProfiles[rawName] = captureCurrentProfileSettings();
+
+            if (!persistSavedProfiles(savedProfiles)) {
+                showProfileFeedback('Impossibile salvare il profilo nello storage.', true);
+                return;
+            }
+
+            profileNameInput.value = '';
+            renderProfilesList();
+            showProfileFeedback(isOverwrite ? 'Profilo aggiornato.' : 'Profilo salvato.');
+        }
+
+        function applyProfileByName(name) {
+            savedProfiles = loadSavedProfiles();
+            const profile = savedProfiles[name];
+            if (!profile) {
+                renderProfilesList();
+                showProfileFeedback('Profilo non trovato.', true);
+                return;
+            }
+
+            inputMin.value = profile.minPrice ?? '';
+            inputMax.value = profile.maxPrice ?? '';
+            inputBlacklist.value = profile.blacklist ?? '';
+            document.getElementById('tm-check-sponsored').checked = Boolean(profile.hideSponsored);
+            document.getElementById('tm-check-collapse').checked = Boolean(profile.collapseMode);
+            document.getElementById('tm-check-noprice').checked = Boolean(profile.hideNoPrice);
+            document.getElementById('tm-check-companies').checked = Boolean(profile.hideCompanies);
+            document.getElementById('tm-check-adbanners').checked = Boolean(profile.hideAdBanners);
+            document.getElementById('tm-check-autostart').checked = Boolean(profile.autoStartList);
+            document.getElementById('tm-check-autoscroll').checked = Boolean(profile.autoScroll);
+            inputScrollSpeed.value = Math.max(0.5, parseFloat(profile.autoScrollSpeed) || 5);
+            document.getElementById('tm-check-autoskip').checked = Boolean(profile.autoSkip);
+            inputSkipSec.value = Math.max(0.5, parseFloat(profile.autoSkipSeconds) || 3);
+            document.getElementById('tm-check-smartmode').checked = Boolean(profile.smartAutomation);
+
+            applyFilters();
+            showProfileFeedback(`Profilo "${name}" caricato.`);
+        }
+
+        function deleteProfileByName(name) {
+            savedProfiles = loadSavedProfiles();
+            if (!Object.prototype.hasOwnProperty.call(savedProfiles, name)) {
+                renderProfilesList();
+                return;
+            }
+
+            delete savedProfiles[name];
+            if (!persistSavedProfiles(savedProfiles)) {
+                showProfileFeedback('Impossibile eliminare il profilo.', true);
+                return;
+            }
+
+            renderProfilesList();
+            showProfileFeedback(`Profilo "${name}" eliminato.`);
+        }
+
+        profileSaveBtn.addEventListener('click', saveCurrentProfile);
+        profileNameInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                saveCurrentProfile();
+            }
+        });
+
+        // Event delegation sul contenitore lista profili (zero listener duplicati)
+        profilesListEl.addEventListener('click', (e) => {
+            const btn = e.target.closest?.('button[data-action]');
+            if (!btn) return;
+            const action = btn.dataset.action;
+            const name = btn.dataset.profileName;
+            if (!name) return;
+
+            if (action === 'load') {
+                applyProfileByName(name);
+            } else if (action === 'delete') {
+                deleteProfileByName(name);
+            }
+        });
+
         const debouncedApply = () => {
-            clearTimeout(debounceTimer);
-            debounceTimer = setTimeout(applyFilters, 300);
+            if (debounceTimer) clearTimeout(debounceTimer);
+            debounceTimer = setTimeout(() => {
+                debounceTimer = null;
+                applyFilters();
+            }, 300);
         };
 
         [inputMin, inputMax, inputBlacklist, inputScrollSpeed, inputSkipSec].forEach(el => {
             el.addEventListener('input', debouncedApply);
             el.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter') {
-                    clearTimeout(debounceTimer);
                     applyFilters();
                 }
             });
@@ -1059,22 +1819,24 @@
             document.getElementById(id).addEventListener('change', applyFilters);
         });
 
-        document.getElementById('tm-btn-toggle').addEventListener('click', () => {
+        toggleBtn.addEventListener('click', () => {
             state.isActive = !state.isActive;
             localStorage.setItem('subitoFilterActive', state.isActive.toString());
+
             if (!state.isActive) {
-                stopAutoScroll();
-                stopAutoSkipCountdown();
+                stopAllBackgroundWork(true);
             } else {
                 userPausedScroll = false;
+                lastPageSignature = getCurrentPageSignature();
+                startObserver();
             }
+
             updateStateUI();
             forceRecalculateAll();
         });
 
         document.getElementById('tm-btn-reset').addEventListener('click', () => {
-            stopAutoScroll();
-            stopAutoSkipCountdown();
+            stopAllBackgroundWork(true);
 
             inputMin.value = '';
             inputMax.value = '';
@@ -1095,6 +1857,9 @@
                 smartAutomation: false, isActive: false
             });
 
+            cachedBlacklistStr = null;
+            cachedBlacklistRegex = null;
+
             ['subitoMinPrice', 'subitoMaxPrice', 'subitoBlacklist'].forEach(k => localStorage.setItem(k, ''));
             [
                 'subitoHideSponsored', 'subitoCollapseMode',
@@ -1112,24 +1877,22 @@
     }
 
     // --- 9. AVVIO ---
-    indexPageData();
     initUI();
     lastPageSignature = getCurrentPageSignature();
 
-    observer.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['src', 'href', 'data-testid']
-    });
-
-    executeAutoStartToList();
-    processCards(Array.from(document.querySelectorAll(CARD_SELECTOR)));
-
-    setTimeout(() => {
+    if (state.isActive) {
         indexPageData();
+        startObserver();
         executeAutoStartToList();
         processCards(Array.from(document.querySelectorAll(CARD_SELECTOR)));
-    }, 600);
+
+        initSyncTimer = setTimeout(() => {
+            initSyncTimer = null;
+            if (!state.isActive) return;
+            indexPageData();
+            executeAutoStartToList();
+            processCards(Array.from(document.querySelectorAll(CARD_SELECTOR)));
+        }, 600);
+    }
 
 })();
